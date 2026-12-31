@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Void Idle - Craft Rarity Popup
 // @namespace    voididle-craft-rarity-popup
-// @version      1.1
+// @version      1.2
 // @description  Pops up the rarity, quality and stats of each tool you craft, and records each craft with its context (level, bonuses, material choices) for later analysis. Read-only — watches requests/responses the game already makes and never sends requests of its own.
 // @match        https://www.voididle.com/*
 // @grant        GM_getValue
@@ -117,10 +117,14 @@
     if (json?.craftingActive) context.activeRecipeId = json.craftingActive.recipeId;
   }
 
+  // Fed by both the /api/crafting/tick fallback poll and the websocket craftTick
+  // (which names the fields profLevel/profXp).
   function onCraftingTick(json) {
-    if (json?.profession === 'engineering' && json.professionLevel != null) {
-      context.engineeringLevel = json.professionLevel;
-      context.engineeringXp = json.professionXp;
+    if (json?.profession !== 'engineering') return;
+    const level = json.professionLevel ?? json.profLevel;
+    if (level != null) {
+      context.engineeringLevel = level;
+      context.engineeringXp = json.professionXp ?? json.profXp;
     }
   }
 
@@ -145,12 +149,14 @@
 
   // -----------------------------------------------------------------------
   // DETECTION
-  // With "Craft for Shop" on, crafted tools land in /api/shop/mine -> shop.gear
-  // (polled every few seconds). With it off they land in /api/inventory.
-  // A tool id we haven't seen before = a new craft.
+  // The game reports each finished craft over its websocket as a craftTick
+  // whose newItems lists the crafted items; the page re-broadcasts it as a
+  // "ws-craftTick" window event. Tools also show up in /api/shop/mine ->
+  // shop.gear ("Craft for Shop" on) and /api/inventory, which the game only
+  // fetches on load or when a panel opens. A tool id we haven't seen before =
+  // a new craft.
   // -----------------------------------------------------------------------
-  function toolsFrom(source, json) {
-    const list = source === 'shop' ? json?.shop?.gear : json;
+  function toolsFrom(list) {
     if (!Array.isArray(list)) return [];
     return list.filter(it => it && it.id && TOOL_TYPES.has(it.type));
   }
@@ -190,12 +196,12 @@
     };
   }
 
-  function handleItems(source, json) {
-    const tools = toolsFrom(source, json);
+  function handleItems(source, items, { allNew = false } = {}) {
+    const tools = toolsFrom(items);
     if (tools.length === 0) return;
 
-    // First response ever from this source: remember what's already there, no popup.
-    if (!initialized[source]) {
+    // First full listing ever from this source: remember what's already there, no popup.
+    if (!allNew && !initialized[source]) {
       tools.forEach(t => seen.add(t.id));
       initialized[source] = true;
       save(SEEN_KEY, [...seen]);
@@ -216,7 +222,7 @@
   }
 
   const ROUTES = [
-    [/\/api\/shop\/mine(\?|$)/, j => handleItems('shop', j)],
+    [/\/api\/shop\/mine(\?|$)/, j => handleItems('shop', j?.shop?.gear)],
     [/\/api\/inventory(\?|$)/, j => handleItems('inv', j)],
     [/\/api\/crafting(\?|$)/, onCraftingState],
     [/\/api\/crafting\/tick(\?|$)/, onCraftingTick],
@@ -243,11 +249,23 @@
     return res;
   };
 
+  // Observe-only: the game dispatches this itself for every websocket craftTick.
+  page.addEventListener('ws-craftTick', e => {
+    try {
+      // Copy out of the page's object so Firefox's sandbox wrappers can't hide fields.
+      const tick = JSON.parse(JSON.stringify(e.detail || {}));
+      onCraftingTick(tick);
+      if (tick.newItems?.length) {
+        handleItems(tick.craftForShop ? 'shop' : 'inv', tick.newItems, { allNew: true });
+      }
+    } catch (err) { /* never interfere with the game */ }
+  });
+
   // -----------------------------------------------------------------------
   // EXPORT
   // -----------------------------------------------------------------------
   function exportHistory() {
-    const data = { exportedAt: new Date().toISOString(), scriptVersion: '1.1', crafts: history };
+    const data = { exportedAt: new Date().toISOString(), scriptVersion: '1.2', crafts: history };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
