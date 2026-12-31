@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Void Idle - Craft Rarity Popup
 // @namespace    voididle-craft-rarity-popup
-// @version      1.2
-// @description  Pops up the rarity, quality and stats of each tool you craft, and records each craft with its context (level, bonuses, material choices) for later analysis. Read-only — watches requests/responses the game already makes and never sends requests of its own.
+// @version      1.3
+// @description  Pops up the rarity, quality and stats of each tool you craft, and records each craft with its context (level, bonuses, material choices) for later analysis. Watches the game's own traffic; with Craft for Shop on, reads your shop listing once after each tool craft.
 // @match        https://www.voididle.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -229,7 +229,7 @@
     [/\/api\/community-buffs(\?|$)/, onCommunityBuffs],
   ];
 
-  // Observe-only fetch hook: the game's request and response pass through untouched.
+  // Fetch hook: the game's request and response pass through untouched.
   const page = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const origFetch = page.fetch;
   page.fetch = async function (...args) {
@@ -249,7 +249,30 @@
     return res;
   };
 
-  // Observe-only: the game dispatches this itself for every websocket craftTick.
+  // A shop-mode craftTick only says "+1 Rare Copper Flask → shop"; the tool's
+  // id, quality and stats are only in /api/shop/mine, which the game no longer
+  // polls. So after an engineering craft lands in the shop, read it once — the
+  // same request the game makes on load. Ticks that arrive while one is in
+  // flight are folded into a single follow-up read.
+  let shopReadBusy = false;
+  let shopReadAgain = false;
+  async function readShop() {
+    if (shopReadBusy) { shopReadAgain = true; return; }
+    shopReadBusy = true;
+    try {
+      do {
+        shopReadAgain = false;
+        const token = sessionStorage.getItem('authToken') || localStorage.getItem('authToken');
+        const res = await origFetch.call(page, '/api/shop/mine', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (res.ok) handleItems('shop', (await res.json())?.shop?.gear);
+      } while (shopReadAgain);
+    } catch (err) { /* next craft tries again */ }
+    shopReadBusy = false;
+  }
+
+  // The game dispatches this itself for every websocket craftTick.
   page.addEventListener('ws-craftTick', e => {
     try {
       // Copy out of the page's object so Firefox's sandbox wrappers can't hide fields.
@@ -257,6 +280,8 @@
       onCraftingTick(tick);
       if (tick.newItems?.length) {
         handleItems(tick.craftForShop ? 'shop' : 'inv', tick.newItems, { allNew: true });
+      } else if (tick.craftForShop && tick.profession === 'engineering' && tick.craftsDone > 0) {
+        readShop();
       }
     } catch (err) { /* never interfere with the game */ }
   });
@@ -265,7 +290,7 @@
   // EXPORT
   // -----------------------------------------------------------------------
   function exportHistory() {
-    const data = { exportedAt: new Date().toISOString(), scriptVersion: '1.2', crafts: history };
+    const data = { exportedAt: new Date().toISOString(), scriptVersion: '1.3', crafts: history };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
